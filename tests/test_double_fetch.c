@@ -1,11 +1,18 @@
 #include "virtio_ring_audit.h"
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
+
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 struct audit_ctx {
   size_t count;
   uint64_t total_bytes;
+  volatile struct vring_desc *mutate_target;
+  size_t mutate_len;
 };
 
 static void mock_submit(uint64_t addr, uint32_t len, uint16_t flags, void *opaque) {
@@ -16,12 +23,35 @@ static void mock_submit(uint64_t addr, uint32_t len, uint16_t flags, void *opaqu
   assert(len > 0 && len <= KSL_MAX_IO_BYTES);
   c->count += 1;
   c->total_bytes += len;
+
+  /* If active, simulate a hostile guest mutating shared ring memory mid-commit */
+  if (c->mutate_target) {
+    for (size_t i = 0; i < c->mutate_len; ++i) {
+      c->mutate_target[i].len = 0xFFFFFFFFu;
+      c->mutate_target[i].flags = 0xFFFFu;
+    }
+  }
 }
 
-int main(void) {
-  struct audit_ctx ctx = {0, 0};
+#if !defined(_WIN32)
+struct race_args {
+  volatile struct vring_desc *ring;
+  atomic_int stop;
+};
 
+static void *guest_mutator_thread(void *arg) {
+  struct race_args *ra = (struct race_args *)arg;
+  uint32_t toggle = 0;
+  while (!atomic_load_explicit(&ra->stop, memory_order_relaxed)) {
+    ra->ring[0].len = (toggle++ & 1u) ? 256u : (KSL_MAX_IO_BYTES + 4096u);
+  }
+  return NULL;
+}
+#endif
+
+int main(void) {
   /* 1. Valid 3-descriptor chain */
+  struct audit_ctx ctx = {0, 0, NULL, 0};
   struct vring_desc ring[4] = {
     {0x1000, 512,  VRING_DESC_F_NEXT, 2},
     {0x2000, 1024, 0,                 0},
@@ -32,26 +62,62 @@ int main(void) {
   assert(ctx.count == 3);
   assert(ctx.total_bytes == 512 + 256 + 1024);
 
-  /* 2. Reject zero-length descriptor */
+  /* 2. Reject zero-length descriptor with ZERO submissions */
+  struct audit_ctx fail_ctx = {0, 0, NULL, 0};
   struct vring_desc zero_ring[2] = {{0x1000, 0, 0, 0}, {0, 0, 0, 0}};
-  assert(ksl_process_desc_chain(zero_ring, 2, 0, mock_submit, &ctx) == KSL_ERR_E2BIG);
+  assert(ksl_process_desc_chain(zero_ring, 2, 0, mock_submit, &fail_ctx) == KSL_ERR_E2BIG);
+  assert(fail_ctx.count == 0);
 
-  /* 3. Reject oversize descriptor */
+  /* 3. Reject oversize descriptor with ZERO submissions */
   struct vring_desc big_ring[2] = {{0x1000, KSL_MAX_IO_BYTES + 1, 0, 0}, {0, 0, 0, 0}};
-  assert(ksl_process_desc_chain(big_ring, 2, 0, mock_submit, &ctx) == KSL_ERR_E2BIG);
+  assert(ksl_process_desc_chain(big_ring, 2, 0, mock_submit, &fail_ctx) == KSL_ERR_E2BIG);
+  assert(fail_ctx.count == 0);
 
-  /* 4. Reject out-of-bounds head / next index */
+  /* 4. Reject out-of-bounds head / next index with ZERO partial submissions */
   struct vring_desc oob_ring[2] = {{0x1000, 64, VRING_DESC_F_NEXT, 9}, {0, 0, 0, 0}};
-  assert(ksl_process_desc_chain(oob_ring, 2, 0, mock_submit, &ctx) == KSL_ERR_EINVAL);
-  assert(ksl_process_desc_chain(oob_ring, 2, 2, mock_submit, &ctx) == KSL_ERR_EINVAL);
+  assert(ksl_process_desc_chain(oob_ring, 2, 0, mock_submit, &fail_ctx) == KSL_ERR_EINVAL);
+  assert(ksl_process_desc_chain(oob_ring, 2, 2, mock_submit, &fail_ctx) == KSL_ERR_EINVAL);
+  assert(fail_ctx.count == 0);
 
-  /* 5. Fail closed with -ELOOP on cyclic descriptor chain */
+  /* 5. Fail closed with -ELOOP and ZERO partial submissions on cyclic chain */
   struct vring_desc loop_ring[2] = {
     {0x1000, 64, VRING_DESC_F_NEXT, 1},
     {0x2000, 64, VRING_DESC_F_NEXT, 0},
   };
-  assert(ksl_process_desc_chain(loop_ring, 2, 0, mock_submit, &ctx) == KSL_ERR_ELOOP);
+  assert(ksl_process_desc_chain(loop_ring, 2, 0, mock_submit, &fail_ctx) == KSL_ERR_ELOOP);
+  assert(fail_ctx.count == 0);
 
-  puts("virtio-desc-audit: all 5 descriptor chain safety tests passed.");
+  /* 6. Callback-interleaved guest mutation during commit cannot corrupt staged snapshots */
+  struct vring_desc mut_ring[4] = {
+    {0x1000, 512,  VRING_DESC_F_NEXT, 2},
+    {0x2000, 1024, 0,                 0},
+    {0x3000, 256,  VRING_DESC_F_NEXT, 1},
+    {0x4000, 128,  0,                 0},
+  };
+  struct audit_ctx mut_ctx = {0, 0, mut_ring, 4};
+  assert(ksl_process_desc_chain(mut_ring, 4, 0, mock_submit, &mut_ctx) == 0);
+  assert(mut_ctx.count == 3);
+  assert(mut_ctx.total_bytes == 512 + 256 + 1024);
+
+#if !defined(_WIN32)
+  /* 7. Multi-threaded racing guest mutator stress test (POSIX/Linux CI) */
+  volatile struct vring_desc race_ring[2] = {
+    {0x1000, 256, 0, 0},
+    {0x2000, 256, 0, 0},
+  };
+  struct race_args ra = {race_ring, 0};
+  pthread_t th;
+  assert(pthread_create(&th, NULL, guest_mutator_thread, &ra) == 0);
+  struct audit_ctx race_ctx = {0, 0, NULL, 0};
+  for (int iter = 0; iter < 50000; ++iter) {
+    int rc = ksl_process_desc_chain(race_ring, 2, 0, mock_submit, &race_ctx);
+    assert(rc == 0 || rc == KSL_ERR_E2BIG);
+  }
+  atomic_store_explicit(&ra.stop, 1, memory_order_relaxed);
+  assert(pthread_join(th, NULL) == 0);
+  puts("virtio-desc-audit: all 7 fail-closed, mutation, and pthread race tests passed.");
+#else
+  puts("virtio-desc-audit: all 6 fail-closed and callback-mutation tests passed.");
+#endif
   return 0;
 }

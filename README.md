@@ -1,15 +1,15 @@
 # virtio-desc-audit
 
-Minimal C11 reference implementation and double-fetch (`CWE-367`) / cyclic-ring (`-ELOOP`) test harness for paravirtualised VirtIO split-ring descriptor chains, accompanying Kestrel Lab technical note [KSL-2026-01](https://kestrellab.net/research#ksl-2026-01).
+Minimal C11 two-phase fail-closed reference implementation and double-fetch (`CWE-367`) / cyclic-ring (`-ELOOP`) test suite for paravirtualised VirtIO split-ring descriptor chains, accompanying Kestrel Lab technical note [KSL-2026-01](https://kestrellab.net/research#ksl-2026-01).
 
 ## Overview
 
-In VirtIO split-ring queues, `struct vring_desc` tables live in guest-writable shared memory. Host backends that validate `len` / `flags` and subsequently re-read fields from guest RAM expose a classic time-of-check-to-time-of-use (`CWE-367`) race condition, while naive loop exits on `steps == qsize` silently treat cyclic descriptor chains as valid.
+In VirtIO split-ring queues, `struct vring_desc` tables live in guest-writable shared memory. Host backends that validate `len` / `flags` and subsequently re-read fields from guest RAM expose a time-of-check-to-time-of-use (`CWE-367`) race condition, while single-phase walks can submit partial DMA operations before discovering a malformed or cyclic chain.
 
 `virtio-desc-audit` demonstrates:
-- Copy-once local stack snapshotting (`read_once_u64/u32/u16`) with an acquire memory fence (`atomic_thread_fence(memory_order_acquire)`).
-- Fail-closed cyclic-chain detection returning `-ELOOP` when `VRING_DESC_F_NEXT` remains set after `qsize` steps (mirroring upstream Linux `drivers/vhost/vhost.c`).
-- Deterministic unit tests and callback-interleaved concurrent-guest mutation tests (`tests/test_double_fetch.c`).
+- **Two-phase fail-closed chain validation:** Phase 1 snapshots each descriptor once into a bounded private host stack array (`read_once_u64/u32/u16` + `atomic_thread_fence(memory_order_acquire)`) and validates all indices, lengths, and chain termination before Phase 2 invokes `submit_cb`. Invalid, out-of-bounds, oversized, or cyclic (`-ELOOP`) chains produce **zero** DMA submissions.
+- **Explicit concurrency scope:** Volatile per-field reads prevent compiler/host double-fetch TOCTOU against validated values; they do not provide a hardware-atomic multi-word burst across concurrent torn guest writes.
+- **Verification suite (`tests/test_double_fetch.c`):** Unit tests verifying valid chains and zero-submission rejection on zero-length, oversize, out-of-bounds, and cyclic chains, a callback-interleaved shared-memory mutation test, and a 50,000-iteration POSIX `pthread` racing-guest stress test on Linux/macOS.
 
 ## Build & Test
 
@@ -17,7 +17,7 @@ In VirtIO split-ring queues, `struct vring_desc` tables live in guest-writable s
 make test
 ```
 
-On Linux/macOS with Clang/GCC sanitisers:
+On Linux/macOS with Clang/GCC sanitisers (`-fsanitize=address,undefined -fno-sanitize-recover=all`):
 ```bash
 make test-san
 ```

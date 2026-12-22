@@ -17,11 +17,16 @@ int ksl_process_desc_chain(volatile const struct vring_desc *guest_ring,
                            uint16_t head,
                            ksl_dma_submit_fn submit_cb,
                            void *ctx) {
-  if (!guest_ring || qsize == 0 || !submit_cb) {
+  if (!guest_ring || qsize == 0 || qsize > KSL_MAX_CHAIN_DESCS || !submit_cb) {
     return KSL_ERR_EINVAL;
   }
 
+  /* Phase 1: Snapshot and validate the entire descriptor chain into private host stack */
+  struct vring_desc staged[KSL_MAX_CHAIN_DESCS];
+  uint16_t count = 0;
   uint16_t idx = head;
+  int terminated = 0;
+
   for (uint16_t steps = 0; steps < qsize; ++steps) {
     if (idx >= qsize) {
       return KSL_ERR_EINVAL;
@@ -38,13 +43,22 @@ int ksl_process_desc_chain(volatile const struct vring_desc *guest_ring,
       return KSL_ERR_E2BIG;
     }
 
-    submit_cb(local.addr, local.len, local.flags, ctx);
+    staged[count++] = local;
 
     if (!(local.flags & VRING_DESC_F_NEXT)) {
-      return 0;
+      terminated = 1;
+      break;
     }
     idx = local.next;
   }
 
-  return KSL_ERR_ELOOP;
+  if (!terminated) {
+    return KSL_ERR_ELOOP;
+  }
+
+  /* Phase 2: Commit DMA submissions exclusively from validated host stack snapshots */
+  for (uint16_t i = 0; i < count; ++i) {
+    submit_cb(staged[i].addr, staged[i].len, staged[i].flags, ctx);
+  }
+  return 0;
 }
