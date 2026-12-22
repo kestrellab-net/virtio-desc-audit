@@ -9,10 +9,11 @@ jobs:
   build-and-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compile and run C11 tests (GCC)
         run: make test CC=gcc
-      - name: Compile and run ASan/UBSan tests (Clang)
+      - name: Compile and run ASan/UBSan and TSan tests (Clang)
         run: |
           sudo apt-get update && sudo apt-get install -y clang
           make test-san CC=clang
+          make test-tsan CC=clang

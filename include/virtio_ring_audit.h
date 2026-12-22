@@ -28,20 +28,22 @@ typedef void (*ksl_dma_submit_fn)(uint64_t addr, uint32_t len, uint16_t flags, v
 /*
  * Two-phase fail-closed VirtIO split-ring descriptor chain validator:
  *
- * Phase 1 snapshots each descriptor field once from guest-writable shared
- * memory into private host stack storage (`read_once_*` + acquire fence) and
- * validates bounds, length, and acyclicity across the entire chain.
+ * Phase 1 snapshots each descriptor field once from guest-shared memory using
+ * C11 relaxed atomic loads (`atomic_load_explicit`) followed by an acquire
+ * fence into private host stack storage, validating indices, length bounds,
+ * and chain termination across the full bounded chain.
  *
  * Phase 2 invokes `submit_cb` solely from the private host snapshot array only
- * after the full chain passes validation — guaranteeing zero DMA submissions
- * on invalid, oversized, out-of-bounds, or cyclic (`KSL_ERR_ELOOP`) chains and
- * preventing host CWE-367 re-fetches of guest RAM after validation.
+ * after the entire chain passes validation — guaranteeing zero DMA submissions
+ * on zero-length, oversized, out-of-bounds, or cyclic (`KSL_ERR_ELOOP`) chains
+ * and preventing host CWE-367 double-fetches of guest RAM after validation.
  *
- * Note: Individual volatile field loads prevent compiler/host re-fetch TOCTOU
- * against the validated values; they do not provide a hardware-atomic multi-word
- * snapshot across concurrent torn guest writes.
+ * Note: Per-field relaxed atomic loads are C11 data-race-free against matching
+ * atomic writers and prevent host TOCTOU reloads against validated values; they
+ * do not provide a single multi-word hardware-atomic snapshot across torn
+ * multi-field guest writes.
  */
-int ksl_process_desc_chain(volatile const struct vring_desc *guest_ring,
+int ksl_process_desc_chain(const struct vring_desc *guest_ring,
                            uint16_t qsize,
                            uint16_t head,
                            ksl_dma_submit_fn submit_cb,

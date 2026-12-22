@@ -2,17 +2,21 @@
 
 #include <stdatomic.h>
 
-static inline uint64_t read_once_u64(volatile const uint64_t *p) {
-  return *p;
+/*
+ * C11 data-race-free single-load helpers using compiler atomic intrinsics /
+ * C11 relaxed atomic loads matching VirtIO split-ring field widths.
+ */
+static inline uint64_t ksl_load_once_u64(const uint64_t *p) {
+  return __atomic_load_n(p, __ATOMIC_RELAXED);
 }
-static inline uint32_t read_once_u32(volatile const uint32_t *p) {
-  return *p;
+static inline uint32_t ksl_load_once_u32(const uint32_t *p) {
+  return __atomic_load_n(p, __ATOMIC_RELAXED);
 }
-static inline uint16_t read_once_u16(volatile const uint16_t *p) {
-  return *p;
+static inline uint16_t ksl_load_once_u16(const uint16_t *p) {
+  return __atomic_load_n(p, __ATOMIC_RELAXED);
 }
 
-int ksl_process_desc_chain(volatile const struct vring_desc *guest_ring,
+int ksl_process_desc_chain(const struct vring_desc *guest_ring,
                            uint16_t qsize,
                            uint16_t head,
                            ksl_dma_submit_fn submit_cb,
@@ -33,10 +37,10 @@ int ksl_process_desc_chain(volatile const struct vring_desc *guest_ring,
     }
 
     struct vring_desc local;
-    local.addr  = read_once_u64(&guest_ring[idx].addr);
-    local.len   = read_once_u32(&guest_ring[idx].len);
-    local.flags = read_once_u16(&guest_ring[idx].flags);
-    local.next  = read_once_u16(&guest_ring[idx].next);
+    local.addr  = ksl_load_once_u64(&guest_ring[idx].addr);
+    local.len   = ksl_load_once_u32(&guest_ring[idx].len);
+    local.flags = ksl_load_once_u16(&guest_ring[idx].flags);
+    local.next  = ksl_load_once_u16(&guest_ring[idx].next);
     atomic_thread_fence(memory_order_acquire);
 
     if (local.len == 0 || local.len > KSL_MAX_IO_BYTES) {

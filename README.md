@@ -7,9 +7,9 @@ Minimal C11 two-phase fail-closed reference implementation and double-fetch (`CW
 In VirtIO split-ring queues, `struct vring_desc` tables live in guest-writable shared memory. Host backends that validate `len` / `flags` and subsequently re-read fields from guest RAM expose a time-of-check-to-time-of-use (`CWE-367`) race condition, while single-phase walks can submit partial DMA operations before discovering a malformed or cyclic chain.
 
 `virtio-desc-audit` demonstrates:
-- **Two-phase fail-closed chain validation:** Phase 1 snapshots each descriptor once into a bounded private host stack array (`read_once_u64/u32/u16` + `atomic_thread_fence(memory_order_acquire)`) and validates all indices, lengths, and chain termination before Phase 2 invokes `submit_cb`. Invalid, out-of-bounds, oversized, or cyclic (`-ELOOP`) chains produce **zero** DMA submissions.
-- **Explicit concurrency scope:** Volatile per-field reads prevent compiler/host double-fetch TOCTOU against validated values; they do not provide a hardware-atomic multi-word burst across concurrent torn guest writes.
-- **Verification suite (`tests/test_double_fetch.c`):** Unit tests verifying valid chains and zero-submission rejection on zero-length, oversize, out-of-bounds, and cyclic chains, a callback-interleaved shared-memory mutation test, and a 50,000-iteration POSIX `pthread` racing-guest stress test on Linux/macOS.
+- **Two-phase fail-closed chain validation:** Phase 1 snapshots each descriptor field once from shared memory using C11 data-race-free relaxed atomic loads (`ksl_load_once_u64/u32/u16` + `atomic_thread_fence(memory_order_acquire)`) into a bounded private host stack array and validates all indices, lengths, and chain termination before Phase 2 invokes `submit_cb`. Invalid, out-of-bounds, oversized, or cyclic (`-ELOOP`) chains produce **zero** DMA submissions.
+- **Explicit concurrency scope:** Per-field relaxed atomic loads are C11 data-race-free against matching atomic writers and prevent host double-fetch TOCTOU against validated values; they do not provide a single multi-word hardware-atomic snapshot across torn multi-field guest writes.
+- **Verification suite (`tests/test_double_fetch.c`):** Unit tests verifying valid chains and zero-submission rejection on zero-length, oversize, out-of-bounds, and cyclic chains, a callback-interleaved shared-memory mutation test, and a ThreadSanitizer-clean 50,000-iteration POSIX `pthread` concurrent atomic-mutator stress test asserting active mutations and both accepted and rejected runs on Linux/macOS CI.
 
 ## Build & Test
 
@@ -17,9 +17,10 @@ In VirtIO split-ring queues, `struct vring_desc` tables live in guest-writable s
 make test
 ```
 
-On Linux/macOS with Clang/GCC sanitisers (`-fsanitize=address,undefined -fno-sanitize-recover=all`):
+On Linux/macOS with Clang sanitisers (`ASan/UBSan` with `-fno-sanitize-recover=all` and `ThreadSanitizer`):
 ```bash
-make test-san
+make test-san CC=clang
+make test-tsan CC=clang
 ```
 
 ## Security & Disclosure
