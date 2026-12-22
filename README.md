@@ -7,9 +7,9 @@ Minimal C11 reference implementation and double-fetch (`CWE-367`) / cyclic-ring 
 In VirtIO split-ring queues, `struct vring_desc` tables live in guest-writable shared memory. Host backends that validate `len` / `flags` and subsequently re-read fields from guest RAM expose a classic time-of-check-to-time-of-use (`CWE-367`) race condition, while naive loop exits on `steps == qsize` silently treat cyclic descriptor chains as valid.
 
 `virtio-desc-audit` demonstrates:
-- Copy-once local stack snapshotting (`ksl_read_once_*`) with an acquire memory fence (`atomic_thread_fence(memory_order_acquire)`).
+- Copy-once local stack snapshotting (`read_once_u64/u32/u16`) with an acquire memory fence (`atomic_thread_fence(memory_order_acquire)`).
 - Fail-closed cyclic-chain detection returning `-ELOOP` when `VRING_DESC_F_NEXT` remains set after `qsize` steps (mirroring upstream Linux `drivers/vhost/vhost.c`).
-- Deterministic unit and multi-threaded concurrent mutation tests (`tests/test_double_fetch.c`).
+- Deterministic unit tests and callback-interleaved concurrent-guest mutation tests (`tests/test_double_fetch.c`).
 
 ## Build & Test
 
