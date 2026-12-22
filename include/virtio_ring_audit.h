@@ -29,9 +29,10 @@ typedef void (*ksl_dma_submit_fn)(uint64_t addr, uint32_t len, uint16_t flags, v
  * Two-phase fail-closed VirtIO split-ring descriptor chain validator:
  *
  * Phase 1 snapshots each descriptor field once from guest-shared memory using
- * C11 relaxed atomic loads (`atomic_load_explicit`) followed by an acquire
- * fence into private host stack storage, validating indices, length bounds,
- * and chain termination across the full bounded chain.
+ * relaxed atomic loads (`__atomic_load_n(..., __ATOMIC_RELAXED)`) followed by
+ * a C11 `atomic_thread_fence(memory_order_acquire)` into private host stack
+ * storage, validating indices, length bounds, and chain termination across the
+ * full bounded chain.
  *
  * Phase 2 invokes `submit_cb` solely from the private host snapshot array only
  * after the entire chain passes validation — guaranteeing zero DMA submissions
